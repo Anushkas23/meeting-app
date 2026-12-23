@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: meetly
+    runtime: node
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PUBLIC_ORIGIN
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: MEETING_EXPIRY_HOURS
+        value: "24"
+      - key: DISCONNECT_GRACE_MS
+        value: "15000"
+      - key: STUN_URL
+        value: stun:stun.l.google.com:19302
+      - key: TURN_PROVIDER
+        sync: false
+      - key: TURN_KEY_ID
+        sync: false
+      - key: TURN_API_KEY
+        sync: false

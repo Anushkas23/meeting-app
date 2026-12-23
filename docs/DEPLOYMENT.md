@@ -45,7 +45,7 @@ with `{ "ttl": 3600 }` and returns temporary UDP/TCP/TLS TURN credentials only t
 You can use the included `render.yaml` Blueprint or configure manually:
 
 - **Environment**: Node
-- **Build Command**: `npm ci && npm run build`
+- **Build Command**: `npm ci --include=dev && npm run build`
 - **Start Command**: `npm start`
 - **Health Check Path**: `/healthz`
 

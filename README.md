@@ -4,7 +4,7 @@
 
 Meetly is a one-to-one real-time video communication web application built with React, Node.js, Express, Socket.IO, MongoDB, and native WebRTC. Users can create a private meeting without creating an account, share an invitation link, and talk with real-time audio, video, and persistent chat.
 
-- **Live Application URL**: *Not yet deployed — configure Render + MongoDB Atlas + TURN using [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).*
+- **Live Application URL**: https://meetly-0mn0.onrender.com *(Free Render Web Service backed by MongoDB Atlas — first request after idle may take ~50s to wake; STUN only until TURN keys are configured)*
 - **Demo Video URL**: *Not yet recorded — walkthrough script available in [docs/DEMO-SCRIPT.md](docs/DEMO-SCRIPT.md).*
 
 ---

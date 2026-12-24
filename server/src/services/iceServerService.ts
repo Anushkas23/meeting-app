@@ -6,6 +6,7 @@ interface CloudflareTurnResponse {
 }
 
 const DEFAULT_STUN_URL = 'stun:stun.l.google.com:19302';
+const BACKUP_STUN_URL = 'stun:stun1.l.google.com:19302';
 const CLOUDFLARE_TURN_TTL_SECONDS = 3600;
 const REQUEST_TIMEOUT_MS = 5000;
 
@@ -16,7 +17,11 @@ function buildStunServers(stunUrl: string): IceServerConfig[] {
     .filter(Boolean);
 
   if (urls.length === 0) {
-    return [{ urls: DEFAULT_STUN_URL }];
+    return [{ urls: [DEFAULT_STUN_URL, BACKUP_STUN_URL] }];
+  }
+
+  if (urls.length === 1 && urls[0] === DEFAULT_STUN_URL) {
+    urls.push(BACKUP_STUN_URL);
   }
 
   return [{ urls }];

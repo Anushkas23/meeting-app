@@ -12,6 +12,8 @@ interface VideoGridProps {
   localCameraEnabled: boolean;
   peer: PublicParticipant | null;
   peerReconnecting: boolean;
+  socketReconnecting?: boolean;
+  turnConfigured?: boolean | null;
   phase: ConnectionPhase;
   inviteUrl: string;
   onRetryConnection: () => void;
@@ -25,6 +27,8 @@ export function VideoGrid({
   localCameraEnabled,
   peer,
   peerReconnecting,
+  socketReconnecting = false,
+  turnConfigured = null,
   phase,
   inviteUrl,
   onRetryConnection,
@@ -41,13 +45,15 @@ export function VideoGrid({
             className="h-full w-full"
           />
 
-          {(peerReconnecting || phase === 'reconnecting') && (
+          {(peerReconnecting || phase === 'reconnecting' || socketReconnecting) && (
             <div className="absolute inset-x-0 top-4 z-10 flex justify-center px-4">
               <div className="inline-flex items-center gap-2 rounded-full border border-[#F59E0B]/40 bg-[#1B1E27]/90 px-4 py-1.5 text-xs font-medium text-amber-200 backdrop-blur-sm">
                 <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                 {peerReconnecting
                   ? `${peer.displayName} is reconnecting...`
-                  : 'Reconnecting call...'}
+                  : phase === 'connected' && socketReconnecting
+                    ? 'Reconnecting chat & signaling...'
+                    : 'Reconnecting call...'}
               </div>
             </div>
           )}
@@ -62,6 +68,11 @@ export function VideoGrid({
                 <p className="mt-1.5 text-sm text-slate-400">
                   The peer connection could not recover automatically. You can retry connecting while staying in chat.
                 </p>
+                {turnConfigured === false && (
+                  <p className="mt-3 rounded-[10px] border border-[#F59E0B]/30 bg-[#2A2112]/80 px-3 py-2 text-xs text-amber-200">
+                    No TURN relay server is configured on this server. Calls across different Wi-Fi or mobile networks may fail to connect.
+                  </p>
+                )}
               </div>
               <Button variant="primary" size="md" onClick={onRetryConnection}>
                 <RefreshCw className="h-4 w-4" aria-hidden="true" />

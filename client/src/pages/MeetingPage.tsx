@@ -182,6 +182,7 @@ function MeetingRoom({ roomId }: { roomId: string }) {
 
   const syncHistoryRef = useRef<() => Promise<void>>(async () => {});
   const isWebRtcHealthyRef = useRef(false);
+  const peerReconnectingRef = useRef(false);
 
   const handleCallReady = useCallback((payload: CallReadyPayload) => {
     void webrtcRef.current?.startCall(payload);
@@ -250,10 +251,15 @@ function MeetingRoom({ roomId }: { roomId: string }) {
     requestRetryRef.current = socketState.requestCallRetry;
   }, [socketState.requestCallRetry]);
 
+  useEffect(() => {
+    peerReconnectingRef.current = socketState.peerReconnecting;
+  }, [socketState.peerReconnecting]);
+
   const webrtc = useWebRTC({
     roomId,
     socket: socketState.socket,
     isHealthyRef: isWebRtcHealthyRef,
+    peerReconnectingRef,
     getLocalTracks: media.getLocalTracks,
     onRequestRetry: handleRequestRetry,
   });
@@ -264,6 +270,74 @@ function MeetingRoom({ roomId }: { roomId: string }) {
       closeConnection: webrtc.closeConnection,
     };
   }, [webrtc.startCall, webrtc.closeConnection]);
+
+  // Keep active WebRTC senders and peer media state in sync if initial media finishes acquiring after entering the call.
+  const {
+    localStream: currentLocalStream,
+    micEnabled: currentMicEnabled,
+    cameraEnabled: currentCameraEnabled,
+    getLocalTracks: currentGetLocalTracks,
+  } = media;
+  const {
+    replaceAudioTrack: currentReplaceAudioTrack,
+    replaceVideoTrack: currentReplaceVideoTrack,
+  } = webrtc;
+  const {
+    socketStatus: currentSocketStatus,
+    emitMediaState: currentEmitMediaState,
+  } = socketState;
+
+  const syncedMediaRef = useRef<{
+    audioId: string | null;
+    videoId: string | null;
+    mic: boolean;
+    cam: boolean;
+  }>({ audioId: null, videoId: null, mic: true, cam: true });
+
+  useEffect(() => {
+    if (!inCall) {
+      syncedMediaRef.current = {
+        audioId: null,
+        videoId: null,
+        mic: currentMicEnabled,
+        cam: currentCameraEnabled,
+      };
+      return;
+    }
+
+    const { audioTrack, videoTrack } = currentGetLocalTracks();
+    const audioId = audioTrack?.id ?? null;
+    const videoId = videoTrack?.id ?? null;
+    const prev = syncedMediaRef.current;
+
+    if (audioTrack && audioId !== prev.audioId) {
+      void currentReplaceAudioTrack(audioTrack);
+    }
+    if (videoTrack && videoId !== prev.videoId) {
+      void currentReplaceVideoTrack(videoTrack);
+    }
+    let nextMic = prev.mic;
+    let nextCam = prev.cam;
+    if (currentSocketStatus === 'connected') {
+      if (currentMicEnabled !== prev.mic || currentCameraEnabled !== prev.cam) {
+        currentEmitMediaState(currentMicEnabled, currentCameraEnabled);
+      }
+      nextMic = currentMicEnabled;
+      nextCam = currentCameraEnabled;
+    }
+
+    syncedMediaRef.current = { audioId, videoId, mic: nextMic, cam: nextCam };
+  }, [
+    inCall,
+    currentLocalStream,
+    currentMicEnabled,
+    currentCameraEnabled,
+    currentGetLocalTracks,
+    currentReplaceAudioTrack,
+    currentReplaceVideoTrack,
+    currentSocketStatus,
+    currentEmitMediaState,
+  ]);
 
   const handleChatError = useCallback(
     (message: string) => {
@@ -303,9 +377,11 @@ function MeetingRoom({ roomId }: { roomId: string }) {
   const connectionPhase: ConnectionPhase = useMemo(() => {
     if (view === 'ended') return 'ended';
     if (socketState.socketStatus === 'connecting') return 'joining';
-    if (socketState.socketStatus === 'reconnecting') return 'reconnecting';
-    if (!socketState.peer) return 'waiting';
+    if (!socketState.peer) {
+      return socketState.socketStatus === 'reconnecting' ? 'reconnecting' : 'waiting';
+    }
     if (webrtc.webrtcPhase === 'connected' && !socketState.peerReconnecting) return 'connected';
+    if (socketState.socketStatus === 'reconnecting') return 'reconnecting';
     if (webrtc.webrtcPhase === 'failed') return 'failed';
     if (webrtc.webrtcPhase === 'reconnecting' || socketState.peerReconnecting) return 'reconnecting';
     return 'connecting';
@@ -528,6 +604,8 @@ function MeetingRoom({ roomId }: { roomId: string }) {
             localCameraEnabled={media.cameraEnabled}
             peer={socketState.peer}
             peerReconnecting={socketState.peerReconnecting}
+            socketReconnecting={socketState.socketStatus === 'reconnecting'}
+            turnConfigured={webrtc.turnConfigured}
             phase={connectionPhase}
             inviteUrl={inviteUrl}
             onRetryConnection={() => void webrtc.manualRetry()}

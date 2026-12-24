@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { MicOff, Volume2, VideoOff } from 'lucide-react';
+import { Loader2, MicOff, Volume2, VideoOff } from 'lucide-react';
 import { ParticipantAvatar } from './ParticipantAvatar.js';
 
 interface VideoTileProps {
@@ -23,16 +23,85 @@ export function VideoTile({
 }: VideoTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [trackRevision, setTrackRevision] = useState(0);
+
+  // React to remote/local track mute, unmute, ended, addtrack, and removetrack transitions.
+  useEffect(() => {
+    if (!stream) {
+      return;
+    }
+
+    const bump = () => setTrackRevision((rev) => rev + 1);
+    const attachedTracks = new Set<MediaStreamTrack>();
+
+    const attachTrack = (track: MediaStreamTrack) => {
+      if (attachedTracks.has(track)) {
+        return;
+      }
+      attachedTracks.add(track);
+      track.addEventListener('mute', bump);
+      track.addEventListener('unmute', bump);
+      track.addEventListener('ended', bump);
+    };
+
+    const detachTrack = (track: MediaStreamTrack) => {
+      if (!attachedTracks.has(track)) {
+        return;
+      }
+      attachedTracks.delete(track);
+      track.removeEventListener('mute', bump);
+      track.removeEventListener('unmute', bump);
+      track.removeEventListener('ended', bump);
+    };
+
+    for (const track of stream.getTracks()) {
+      attachTrack(track);
+    }
+
+    const handleAddTrack = (event: MediaStreamTrackEvent) => {
+      attachTrack(event.track);
+      bump();
+    };
+    const handleRemoveTrack = (event: MediaStreamTrackEvent) => {
+      detachTrack(event.track);
+      bump();
+    };
+
+    stream.addEventListener('addtrack', handleAddTrack);
+    stream.addEventListener('removetrack', handleRemoveTrack);
+
+    return () => {
+      stream.removeEventListener('addtrack', handleAddTrack);
+      stream.removeEventListener('removetrack', handleRemoveTrack);
+      for (const track of attachedTracks) {
+        track.removeEventListener('mute', bump);
+        track.removeEventListener('unmute', bump);
+        track.removeEventListener('ended', bump);
+      }
+      attachedTracks.clear();
+    };
+  }, [stream]);
 
   const hasLiveVideoTrack = Boolean(
     cameraEnabled &&
-      stream?.getVideoTracks().some((track) => track.readyState === 'live' && track.enabled),
+      stream
+        ?.getVideoTracks()
+        .some((track) => track.readyState === 'live' && track.enabled && (isLocal || !track.muted)),
   );
+
+  // Use trackRevision so this expression stays live when track mute/ended events fire.
+  void trackRevision;
 
   useEffect(() => {
     const videoEl = videoRef.current;
     if (!videoEl) {
       return;
+    }
+
+    // Set muted and volume imperatively to avoid React JSX muted-attribute quirks on reused elements.
+    videoEl.muted = isLocal;
+    if (!isLocal) {
+      videoEl.volume = 1;
     }
 
     if (videoEl.srcObject !== stream) {
@@ -54,13 +123,15 @@ export function VideoTile({
           }
         });
     }
-  }, [stream, isLocal, hasLiveVideoTrack]);
+  }, [stream, isLocal, hasLiveVideoTrack, trackRevision]);
 
   const handleEnablePlayback = () => {
     const videoEl = videoRef.current;
     if (!videoEl) {
       return;
     }
+    videoEl.muted = false;
+    videoEl.volume = 1;
     void videoEl
       .play()
       .then(() => setAutoplayBlocked(false))
@@ -87,8 +158,17 @@ export function VideoTile({
           <ParticipantAvatar name={displayName} size={compact ? 'sm' : 'lg'} />
           {!compact && (
             <span className="inline-flex items-center gap-1.5 text-xs text-slate-400">
-              <VideoOff className="h-3.5 w-3.5" aria-hidden="true" />
-              Camera off
+              {cameraEnabled ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  {isLocal ? 'Starting camera...' : 'Connecting video...'}
+                </>
+              ) : (
+                <>
+                  <VideoOff className="h-3.5 w-3.5" aria-hidden="true" />
+                  Camera off
+                </>
+              )}
             </span>
           )}
         </div>

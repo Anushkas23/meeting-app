@@ -12,12 +12,19 @@ export type WebRTCPhase = 'idle' | 'connecting' | 'connected' | 'reconnecting' |
 
 const DISCONNECTED_GRACE_MS = 5000;
 const NEGOTIATION_TIMEOUT_MS = 20_000;
+const ICE_FETCH_TIMEOUT_MS = 7000;
+const THROTTLED_RETRY_WAIT_MS = 4500;
 const MAX_AUTO_RETRIES = 2;
+
+const DEFAULT_STUN_SERVERS: RTCIceServer[] = [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+];
 
 interface UseWebRTCOptions {
   roomId: string;
   socket: Socket | null;
   isHealthyRef: React.MutableRefObject<boolean>;
+  peerReconnectingRef?: React.MutableRefObject<boolean>;
   getLocalTracks: () => {
     audioTrack: MediaStreamTrack | null;
     videoTrack: MediaStreamTrack | null;
@@ -29,6 +36,7 @@ export function useWebRTC({
   roomId,
   socket,
   isHealthyRef,
+  peerReconnectingRef,
   getLocalTracks,
   onRequestRetry,
 }: UseWebRTCOptions) {
@@ -48,18 +56,21 @@ export function useWebRTC({
   const pendingIceByCallRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const disconnectedTimerRef = useRef<number | null>(null);
   const negotiationTimerRef = useRef<number | null>(null);
+  const throttledTimerRef = useRef<number | null>(null);
   const retryRequestedGenRef = useRef<number | null>(null);
   const retryCountRef = useRef(0);
 
   const socketRef = useRef<Socket | null>(socket);
   const getLocalTracksRef = useRef(getLocalTracks);
   const onRequestRetryRef = useRef(onRequestRetry);
+  const peerReconnectingRefSafe = useRef(peerReconnectingRef);
 
   useEffect(() => {
     socketRef.current = socket;
     getLocalTracksRef.current = getLocalTracks;
     onRequestRetryRef.current = onRequestRetry;
-  }, [socket, getLocalTracks, onRequestRetry]);
+    peerReconnectingRefSafe.current = peerReconnectingRef;
+  }, [socket, getLocalTracks, onRequestRetry, peerReconnectingRef]);
 
   const clearTimers = useCallback(() => {
     if (disconnectedTimerRef.current !== null) {
@@ -69,6 +80,10 @@ export function useWebRTC({
     if (negotiationTimerRef.current !== null) {
       window.clearTimeout(negotiationTimerRef.current);
       negotiationTimerRef.current = null;
+    }
+    if (throttledTimerRef.current !== null) {
+      window.clearTimeout(throttledTimerRef.current);
+      throttledTimerRef.current = null;
     }
   }, []);
 
@@ -86,6 +101,7 @@ export function useWebRTC({
       if (pcRef.current) {
         pcRef.current.ontrack = null;
         pcRef.current.onicecandidate = null;
+        pcRef.current.onicecandidateerror = null;
         pcRef.current.onconnectionstatechange = null;
         pcRef.current.oniceconnectionstatechange = null;
         pcRef.current.close();
@@ -130,8 +146,25 @@ export function useWebRTC({
       isHealthyRef.current = false;
       setWebrtcPhase('reconnecting');
       void onRequestRetryRef.current(reason).then((res) => {
-        if ((!res.ok || res.throttled) && generationRef.current === expectedGen) {
+        if (generationRef.current !== expectedGen) {
+          return;
+        }
+        if (!res.ok) {
           setWebrtcPhase('failed');
+          return;
+        }
+        if (res.throttled) {
+          // A peer-initiated retry may already be in flight (or the peer is briefly offline).
+          // Wait briefly for call:ready before declaring failure.
+          if (throttledTimerRef.current !== null) {
+            window.clearTimeout(throttledTimerRef.current);
+          }
+          throttledTimerRef.current = window.setTimeout(() => {
+            throttledTimerRef.current = null;
+            if (generationRef.current === expectedGen && !isHealthyRef.current) {
+              setWebrtcPhase('failed');
+            }
+          }, THROTTLED_RETRY_WAIT_MS);
         }
       });
     },
@@ -164,6 +197,32 @@ export function useWebRTC({
         if (generationRef.current !== myGen) {
           return;
         }
+
+        // Spec-compliant Unified Plan answerer: bind local tracks to the transceivers created by the offer.
+        const { audioTrack, videoTrack } = getLocalTracksRef.current();
+        for (const transceiver of pc.getTransceivers()) {
+          if (transceiver.receiver.track.kind === 'audio') {
+            if (transceiver.direction === 'recvonly' || transceiver.direction === 'inactive') {
+              transceiver.direction = 'sendrecv';
+            }
+            audioSenderRef.current = transceiver.sender;
+            if (audioTrack) {
+              await transceiver.sender.replaceTrack(audioTrack);
+            }
+          } else if (transceiver.receiver.track.kind === 'video') {
+            if (transceiver.direction === 'recvonly' || transceiver.direction === 'inactive') {
+              transceiver.direction = 'sendrecv';
+            }
+            videoSenderRef.current = transceiver.sender;
+            if (videoTrack) {
+              await transceiver.sender.replaceTrack(videoTrack);
+            }
+          }
+        }
+        if (generationRef.current !== myGen) {
+          return;
+        }
+
         await flushIceQueue(pc, myGen);
         const answer = await pc.createAnswer();
         if (generationRef.current !== myGen) {
@@ -211,13 +270,22 @@ export function useWebRTC({
         }
       }, NEGOTIATION_TIMEOUT_MS);
 
-      let iceServers: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
+      let iceServers: RTCIceServer[] = DEFAULT_STUN_SERVERS;
+      let iceTimeoutId: number | null = null;
       try {
-        const config = await meetingApi.getIceServers(roomId);
+        const config = await Promise.race([
+          meetingApi.getIceServers(roomId),
+          new Promise<never>((_, reject) => {
+            iceTimeoutId = window.setTimeout(() => {
+              iceTimeoutId = null;
+              reject(new Error('ICE_FETCH_TIMEOUT'));
+            }, ICE_FETCH_TIMEOUT_MS);
+          }),
+        ]);
         if (generationRef.current !== myGen) {
           return;
         }
-        iceServers = config.iceServers;
+        iceServers = config.iceServers.length > 0 ? config.iceServers : DEFAULT_STUN_SERVERS;
         setTurnConfigured(config.turnConfigured);
       } catch {
         if (generationRef.current !== myGen) {
@@ -225,6 +293,10 @@ export function useWebRTC({
         }
         // Continue with safe STUN fallback so local/direct networks can still attempt a call.
         setTurnConfigured(false);
+      } finally {
+        if (iceTimeoutId !== null) {
+          window.clearTimeout(iceTimeoutId);
+        }
       }
 
       const pc = new RTCPeerConnection({ iceServers });
@@ -232,18 +304,21 @@ export function useWebRTC({
       const remoteMedia = new MediaStream();
       remoteStreamRef.current = remoteMedia;
 
-      // Pre-negotiate audio and video transceivers so enabling a camera later uses replaceTrack.
-      const audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
-      const videoTransceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
-      audioSenderRef.current = audioTransceiver.sender;
-      videoSenderRef.current = videoTransceiver.sender;
+      // Host pre-negotiates audio and video transceivers before creating the offer.
+      // Guest binds local tracks to the offer's transceivers inside processOffer (Unified Plan compliant).
+      if (payload.role === 'host') {
+        const audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+        const videoTransceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
+        audioSenderRef.current = audioTransceiver.sender;
+        videoSenderRef.current = videoTransceiver.sender;
 
-      const { audioTrack, videoTrack } = getLocalTracksRef.current();
-      if (audioTrack) {
-        await audioTransceiver.sender.replaceTrack(audioTrack);
-      }
-      if (videoTrack) {
-        await videoTransceiver.sender.replaceTrack(videoTrack);
+        const { audioTrack, videoTrack } = getLocalTracksRef.current();
+        if (audioTrack) {
+          await audioTransceiver.sender.replaceTrack(audioTrack);
+        }
+        if (videoTrack) {
+          await videoTransceiver.sender.replaceTrack(videoTrack);
+        }
       }
 
       if (generationRef.current !== myGen) {
@@ -279,6 +354,16 @@ export function useWebRTC({
         });
       };
 
+      pc.onicecandidateerror = (event) => {
+        if (generationRef.current !== myGen) {
+          return;
+        }
+        console.warn('[WebRTC] ICE candidate error:', {
+          errorCode: event.errorCode,
+          url: event.url,
+        });
+      };
+
       const handleStateChange = () => {
         if (generationRef.current !== myGen) {
           return;
@@ -286,18 +371,23 @@ export function useWebRTC({
         const connState = pc.connectionState;
         const iceState = pc.iceConnectionState;
 
-        if (connState === 'connected' || iceState === 'connected' || iceState === 'completed') {
+        if (connState === 'failed' || iceState === 'failed') {
+          triggerRetryOrFail('ice_failed', myGen);
+          return;
+        }
+
+        const isConnected =
+          connState === 'connected' ||
+          ((connState === undefined || connState === 'new') &&
+            (iceState === 'connected' || iceState === 'completed'));
+
+        if (isConnected) {
           clearTimers();
           isHealthyRef.current = true;
           retryCountRef.current = 0;
           retryRequestedGenRef.current = null;
           setWebrtcPhase('connected');
           setConnectedAt((prev) => prev ?? Date.now());
-          return;
-        }
-
-        if (connState === 'failed' || iceState === 'failed') {
-          triggerRetryOrFail('ice_failed', myGen);
           return;
         }
 
@@ -312,13 +402,18 @@ export function useWebRTC({
               }
               const latestState = pc.connectionState;
               const latestIce = pc.iceConnectionState;
-              if (
-                latestState !== 'connected' &&
-                latestIce !== 'connected' &&
-                latestIce !== 'completed'
-              ) {
-                triggerRetryOrFail('disconnect_timeout', myGen);
+              const recovered =
+                latestState === 'connected' ||
+                ((latestState === undefined || latestState === 'new') &&
+                  (latestIce === 'connected' || latestIce === 'completed'));
+              if (recovered) {
+                return;
               }
+              // Wait for the peer's signaling reconnect rather than burning WebRTC retries while they are offline.
+              if (peerReconnectingRefSafe.current?.current) {
+                return;
+              }
+              triggerRetryOrFail('disconnect_timeout', myGen);
             }, DISCONNECTED_GRACE_MS);
           }
         }
@@ -470,14 +565,28 @@ export function useWebRTC({
   }, []);
 
   const manualRetry = useCallback(async () => {
+    const startGen = generationRef.current;
     retryCountRef.current = 0;
     retryRequestedGenRef.current = null;
+    clearTimers();
     setWebrtcPhase('reconnecting');
     const res = await onRequestRetryRef.current('manual_retry');
-    if (!res.ok || res.throttled) {
-      setWebrtcPhase('failed');
+    if (generationRef.current !== startGen) {
+      return;
     }
-  }, []);
+    if (!res.ok) {
+      setWebrtcPhase('failed');
+      return;
+    }
+    if (res.throttled) {
+      throttledTimerRef.current = window.setTimeout(() => {
+        throttledTimerRef.current = null;
+        if (generationRef.current === startGen && !isHealthyRef.current) {
+          setWebrtcPhase('failed');
+        }
+      }, THROTTLED_RETRY_WAIT_MS);
+    }
+  }, [clearTimers, isHealthyRef]);
 
   useEffect(() => {
     return () => {

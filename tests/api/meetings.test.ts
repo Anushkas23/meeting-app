@@ -196,6 +196,11 @@ describe('Meetly REST API', () => {
     expect(authIce.status).toBe(200);
     expect(authIce.headers['cache-control']).toContain('no-store');
     expect(Array.isArray(authIce.body.data.iceServers)).toBe(true);
+    expect(authIce.body.data.turnConfigured).toBe(false);
+    expect(authIce.body.data.iceServers[0]?.urls).toEqual([
+      'stun:stun.l.google.com:19302',
+      'stun:stun1.l.google.com:19302',
+    ]);
   });
 
   it('11. rejects unauthorized chat history access', async () => {

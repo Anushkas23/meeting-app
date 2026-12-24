@@ -55,6 +55,7 @@ export function useMedia() {
   const videoTrackRef = useRef<MediaStreamTrack | null>(null);
   const micEnabledRef = useRef(true);
   const cameraEnabledRef = useRef(true);
+  const mediaEpochRef = useRef(0);
   const inFlightRef = useRef<Promise<{
     audioTrack: MediaStreamTrack | null;
     videoTrack: MediaStreamTrack | null;
@@ -75,6 +76,8 @@ export function useMedia() {
   }, []);
 
   const stopAllMedia = useCallback(() => {
+    mediaEpochRef.current += 1;
+    inFlightRef.current = null;
     if (audioTrackRef.current) {
       audioTrackRef.current.stop();
       audioTrackRef.current = null;
@@ -95,6 +98,8 @@ export function useMedia() {
     if (inFlightRef.current) {
       return inFlightRef.current;
     }
+
+    const startEpoch = mediaEpochRef.current;
 
     const run = async () => {
       if (!isMediaSupported()) {
@@ -140,6 +145,12 @@ export function useMedia() {
           audio: AUDIO_CONSTRAINTS,
           video: VIDEO_CONSTRAINTS,
         });
+        if (mediaEpochRef.current !== startEpoch) {
+          for (const track of stream.getTracks()) {
+            track.stop();
+          }
+          return { audioTrack: null, videoTrack: null };
+        }
         const newAudio = stream.getAudioTracks()[0] ?? null;
         const newVideo = stream.getVideoTracks()[0] ?? null;
 
@@ -175,6 +186,12 @@ export function useMedia() {
             audio: AUDIO_CONSTRAINTS,
             video: false,
           });
+          if (mediaEpochRef.current !== startEpoch) {
+            for (const track of audioStream.getTracks()) {
+              track.stop();
+            }
+            return { audioTrack: null, videoTrack: null };
+          }
           acquiredAudio = audioStream.getAudioTracks()[0] ?? null;
         } catch (err) {
           audioError = err;
@@ -185,9 +202,22 @@ export function useMedia() {
             audio: false,
             video: VIDEO_CONSTRAINTS,
           });
+          if (mediaEpochRef.current !== startEpoch) {
+            for (const track of videoStream.getTracks()) {
+              track.stop();
+            }
+            acquiredAudio?.stop();
+            return { audioTrack: null, videoTrack: null };
+          }
           acquiredVideo = videoStream.getVideoTracks()[0] ?? null;
         } catch (err) {
           videoError = err;
+        }
+
+        if (mediaEpochRef.current !== startEpoch) {
+          acquiredAudio?.stop();
+          acquiredVideo?.stop();
+          return { audioTrack: null, videoTrack: null };
         }
 
         if (acquiredAudio) {
@@ -232,8 +262,10 @@ export function useMedia() {
 
         return { audioTrack: audioTrackRef.current, videoTrack: videoTrackRef.current };
       } finally {
-        setIsAcquiring(false);
-        inFlightRef.current = null;
+        if (mediaEpochRef.current === startEpoch) {
+          setIsAcquiring(false);
+          inFlightRef.current = null;
+        }
       }
     };
 
@@ -277,8 +309,15 @@ export function useMedia() {
       return { enabled: false, track: null, replaced: false, issue };
     }
 
+    const startEpoch = mediaEpochRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
+      if (mediaEpochRef.current !== startEpoch) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return { enabled: false, track: null, replaced: false };
+      }
       const newTrack = stream.getAudioTracks()[0] ?? null;
       if (!newTrack) {
         throw new Error('No microphone track returned');
@@ -331,8 +370,15 @@ export function useMedia() {
       return { enabled: false, track: null, replaced: false, issue };
     }
 
+    const startEpoch = mediaEpochRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: VIDEO_CONSTRAINTS });
+      if (mediaEpochRef.current !== startEpoch) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return { enabled: false, track: null, replaced: false };
+      }
       const newTrack = stream.getVideoTracks()[0] ?? null;
       if (!newTrack) {
         throw new Error('No camera track returned');
